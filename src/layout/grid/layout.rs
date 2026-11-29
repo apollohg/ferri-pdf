@@ -1,6 +1,7 @@
 use super::{
-    Plan,
+    BaselineContribution, Plan,
     items::{Baselines, Item},
+    tracks::TrackGeometry,
 };
 use crate::document::{BlockBox, BlockContent, ChildEnds};
 use crate::grid::{AvailableSpace, MaxSizing, MinSizing, SizeBounds, SizingItem};
@@ -15,7 +16,59 @@ use crate::layout::{
     },
 };
 use crate::style::{Alignment, BreakBetween, COLUMNS, Overflow, ROWS};
+use std::{ops::Range, rc::Rc};
 
+/// What measuring the items of a grid container takes of the container (CSS Grid 1 §12).
+struct GridContext<'a> {
+    block: BlockSource<'a>,
+    child_ends: ChildEnds,
+    top: f32,
+    bottom: f32,
+    /// Whether the container is a subgrid in its rows.
+    inherited_rows: bool,
+    vertical: VerticalBox,
+    definite: Option<f32>,
+    plan: Plan<'a>,
+    columns: Rc<TrackGeometry>,
+    /// Whether a percentage height of each item cycles through the intrinsic rows it spans.
+    cyclic_tracks: Vec<bool>,
+    fixed_heights: Vec<Option<f32>>,
+    /// The content box the items are placed in.
+    parent: HorizontalBox,
+}
+
+/// The contributions of a grid container's items to its rows, with the baselines they share
+/// and the items measured for them.
+struct RowContributions<'a> {
+    baselines: Baselines,
+    descendant_baselines: Vec<(usize, BaselineContribution)>,
+    /// The row contributions of each subgridded item's descendants.
+    descendants: Vec<(usize, Vec<SizingItem>)>,
+    baseline_items: Vec<BaselineContribution>,
+    items: Vec<Item<'a>>,
+    contributions: Vec<SizingItem>,
+}
+
+/// A grid container's sized rows and its used height.
+struct GridRows {
+    rows: Rc<TrackGeometry>,
+    height: f32,
+    content: f32,
+    constrained: bool,
+    baseline_groups: Rc<[f32]>,
+    row_contributions: Option<Rc<[SizingItem]>>,
+    baseline_contributions: Option<Rc<[BaselineContribution]>>,
+}
+
+/// The cells of a grid container's items laid out in their areas, with the baselines they
+/// share.
+struct GridCells<'a> {
+    cells: Vec<MeasuredCell<'a>>,
+    baselines: Baselines,
+}
+
+/// Measures a grid container. Its items' measurements nest the containers inside them, so
+/// each step of the algorithm keeps a frame of its own, apart from the items it measures.
 pub(crate) fn measure<'a>(
     measurer: &mut Measurer<'a>,
     block: impl Into<BlockSource<'a>>,
@@ -23,7 +76,41 @@ pub(crate) fn measure<'a>(
     containing_height: Option<f32>,
     used_height: Option<f32>,
 ) -> Result<MeasuredBlock<'a>, Failure> {
-    let block = block.into();
+    let context = grid_context(
+        measurer,
+        block.into(),
+        geometry,
+        containing_height,
+        used_height,
+    )?;
+    let mut contributions = RowContributions::new(&context);
+    for index in 0..context.plan.children.len() {
+        contributions.measure_item(measurer, &context, geometry, index)?;
+    }
+    let (baseline_groups, realign) = contributions.align_baselines();
+    contributions.realign_descendants(measurer, &context, &baseline_groups, &realign)?;
+    let rows = size_rows(measurer, &context, &mut contributions, baseline_groups)?;
+    let mut cells = GridCells::new(&context, &contributions.baselines);
+    for (index, item) in contributions.items.into_iter().enumerate() {
+        cells.measure_item(measurer, &context, (geometry, &rows), (index, item))?;
+    }
+    Ok(finish_grid(
+        measurer,
+        context,
+        (geometry, containing_height),
+        rows,
+        cells,
+    ))
+}
+
+#[inline(never)]
+fn grid_context<'a>(
+    measurer: &mut Measurer<'a>,
+    block: BlockSource<'a>,
+    geometry: &HorizontalBox,
+    containing_height: Option<f32>,
+    used_height: Option<f32>,
+) -> Result<GridContext<'a>, Failure> {
     let style = block.style();
     let top = geometry.padding[0] + geometry.border[0];
     let bottom = geometry.padding[2] + geometry.border[2];
@@ -53,7 +140,7 @@ pub(crate) fn measure<'a>(
         [definite, Some(geometry.width)],
         [row_bounds, SizeBounds::default()],
     )?;
-    let columns = std::rc::Rc::new(plan.sizes(
+    let columns = Rc::new(plan.sizes(
         COLUMNS,
         Some(geometry.width),
         &plan.column_contributions(
@@ -79,7 +166,7 @@ pub(crate) fn measure<'a>(
             }
         })
         .collect();
-    let cyclic_tracks: Vec<_> = plan
+    let cyclic_tracks = plan
         .topology
         .placement
         .areas
@@ -90,7 +177,7 @@ pub(crate) fn measure<'a>(
                 .any(|value| *value)
         })
         .collect();
-    let fixed_heights: Vec<_> = plan
+    let fixed_heights = plan
         .topology
         .placement
         .areas
@@ -103,47 +190,109 @@ pub(crate) fn measure<'a>(
             )
         })
         .collect();
-    let mut baselines = Baselines::new(plan.topology.placement.tracks[ROWS]);
-    if inherited_rows
-        && let Some(groups) = plan
-            .inherited
-            .as_ref()
-            .and_then(|parent| parent.baseline_groups(plan.gap(ROWS, definite)))
-    {
-        baselines.groups = groups;
-    }
-    let mut descendant_baselines = Vec::new();
-    let mut prepared = Vec::with_capacity(plan.children.len());
-    let mut contributions = Vec::with_capacity(plan.children.len());
-    let mut descendants = Vec::new();
     let mut parent = geometry.clone();
     parent.containing_rtl = style.used_rtl();
-    for (index, (source, area)) in plan
-        .children
-        .iter()
-        .zip(&plan.topology.placement.areas)
-        .enumerate()
-    {
-        let mut item = Item::new(
-            source,
-            columns.area(area[COLUMNS].clone()),
-            &parent,
-            style,
-            fixed_heights[index],
-            plan.trimmed_sides(index),
-            measurer,
-        )?;
-        item.inline_definite = plan.definite_columns(index, geometry.width, measurer);
-        item.inherit(plan.child_context(index), [None, Some(columns.clone())]);
-        let measured = item.metrics(measurer, fixed_heights[index])?;
-        baselines.push(
+    Ok(GridContext {
+        block,
+        child_ends: ChildEnds::new([block.block]),
+        top,
+        bottom,
+        inherited_rows,
+        vertical,
+        definite,
+        plan,
+        columns,
+        cyclic_tracks,
+        fixed_heights,
+        parent,
+    })
+}
+
+/// Grid item `index` in its column area, before the rows are sized.
+#[inline(never)]
+fn grid_item<'a>(
+    measurer: &Measurer<'a>,
+    context: &GridContext<'a>,
+    geometry: &HorizontalBox,
+    index: usize,
+) -> Result<Item<'a>, Failure> {
+    let plan = &context.plan;
+    let area = &plan.topology.placement.areas[index];
+    let mut item = Item::new(
+        plan.children[index],
+        context.columns.area(area[COLUMNS].clone()),
+        &context.parent,
+        context.block.style(),
+        context.fixed_heights[index],
+        plan.trimmed_sides(index),
+        measurer,
+    )?;
+    item.inline_definite = plan.definite_columns(index, geometry.width, measurer);
+    item.inherit(
+        plan.child_context(index),
+        [None, Some(context.columns.clone())],
+    );
+    Ok(item)
+}
+
+impl<'a> RowContributions<'a> {
+    #[inline(never)]
+    fn new(context: &GridContext<'a>) -> Self {
+        let plan = &context.plan;
+        let mut baselines = Baselines::new(plan.topology.placement.tracks[ROWS]);
+        if context.inherited_rows
+            && let Some(groups) = plan
+                .inherited
+                .as_ref()
+                .and_then(|parent| parent.baseline_groups(plan.gap(ROWS, context.definite)))
+        {
+            baselines.groups = groups;
+        }
+        Self {
+            baselines,
+            descendant_baselines: Vec::new(),
+            descendants: Vec::new(),
+            baseline_items: Vec::new(),
+            items: Vec::with_capacity(plan.children.len()),
+            contributions: Vec::with_capacity(plan.children.len()),
+        }
+    }
+
+    /// Measures grid item `index` at its automatic height and adds its contributions.
+    fn measure_item(
+        &mut self,
+        measurer: &mut Measurer<'a>,
+        context: &GridContext<'a>,
+        geometry: &HorizontalBox,
+        index: usize,
+    ) -> Result<(), Failure> {
+        let item = grid_item(measurer, context, geometry, index)?;
+        let measured = item.metrics(measurer, context.fixed_heights[index])?;
+        self.push(measurer, context, (index, item), &measured)
+    }
+
+    /// Adds `item`, grid item `index` `measured` at its automatic height, with its
+    /// contribution to its rows and those of the subgridded rows inside it.
+    #[inline(never)]
+    fn push(
+        &mut self,
+        measurer: &Measurer<'a>,
+        context: &GridContext<'a>,
+        (index, item): (usize, Item<'a>),
+        measured: &ItemMetrics,
+    ) -> Result<(), Failure> {
+        let plan = &context.plan;
+        let area = &plan.topology.placement.areas[index];
+        let source = item.source;
+        let definite = context.definite;
+        self.baselines.push(
             &area[ROWS],
             [
-                item.baseline(&measured, cyclic_tracks[index]),
-                item.last_descent(&measured, cyclic_tracks[index]),
+                item.baseline(measured, context.cyclic_tracks[index]),
+                item.last_descent(measured, context.cyclic_tracks[index]),
             ],
         );
-        let constraints = item.height(fixed_heights[index]);
+        let constraints = item.height(context.fixed_heights[index]);
         let margins = item.margins[0].unwrap_or(0.0) + item.margins[2].unwrap_or(0.0);
         let shared = super::sizing::shared(source.style(), ROWS);
         if let Some(rows) = &measured.grid_rows {
@@ -168,17 +317,17 @@ pub(crate) fn measure<'a>(
                     };
                     let baseline = source.baseline + edge;
                     let row = contribution.tracks.start;
-                    baselines.groups[row] = baselines.groups[row].max(baseline);
-                    descendant_baselines.push((
+                    self.baselines.groups[row] = self.baselines.groups[row].max(baseline);
+                    self.descendant_baselines.push((
                         index,
-                        super::BaselineContribution {
+                        BaselineContribution {
                             contribution,
                             baseline,
                         },
                     ));
                 }
             }
-            descendants.push((
+            self.descendants.push((
                 index,
                 item.project_rows(rows, area[ROWS].clone(), parent_gap, measurer)?,
             ));
@@ -188,7 +337,7 @@ pub(crate) fn measure<'a>(
         } else {
             measured.height
         } + margins;
-        contributions.push(SizingItem {
+        self.contributions.push(SizingItem {
             tracks: area[ROWS].clone(),
             min_content: outer,
             max_content: outer,
@@ -211,57 +360,100 @@ pub(crate) fn measure<'a>(
                 constraints.automatic_minimum((outer - edges).max(0.0)) + edges
             }),
         });
-        prepared.push(item);
+        self.items.push(item);
+        Ok(())
     }
-    let mut baseline_items = Vec::new();
-    for (index, contribution) in contributions.iter_mut().enumerate() {
-        super::items::add_baseline_shim(contribution, baselines.shim(index));
-        let (row, baseline) = baselines.items[index];
-        if baseline.is_some() {
-            baseline_items.push(super::BaselineContribution {
-                contribution: contribution.clone(),
-                baseline: baselines.groups[row],
-            });
+
+    /// Shims the items' contributions by the space baseline alignment adds to them and adds
+    /// the subgridded descendants' baseline contributions; returns the baseline groups and
+    /// whether each item's descendants lie above them, to be measured again at them.
+    #[inline(never)]
+    fn align_baselines(&mut self) -> (Rc<[f32]>, Vec<bool>) {
+        for (index, contribution) in self.contributions.iter_mut().enumerate() {
+            super::items::add_baseline_shim(contribution, self.baselines.shim(index));
+            let (row, baseline) = self.baselines.items[index];
+            if baseline.is_some() {
+                self.baseline_items.push(BaselineContribution {
+                    contribution: contribution.clone(),
+                    baseline: self.baselines.groups[row],
+                });
+            }
         }
-    }
-    let baseline_groups: std::rc::Rc<[f32]> = std::rc::Rc::from(baselines.groups.clone());
-    let mut realign = vec![false; prepared.len()];
-    for (index, mut item) in descendant_baselines {
-        let target = baselines.groups[item.contribution.tracks.start];
-        realign[index] |= target > item.baseline;
-        super::items::add_baseline_shim(&mut item.contribution, target - item.baseline);
-        item.baseline = target;
-        contributions.push(item.contribution.clone());
-        baseline_items.push(item);
-    }
-    for (index, mut projected) in descendants {
-        if realign[index] {
-            let item = &mut prepared[index];
-            item.parent = item
-                .parent
-                .clone()
-                .map(|parent| parent.with_baselines(baseline_groups.clone()));
-            let measured = item.measure(measurer, fixed_heights[index], None)?;
-            let rows = measured
-                .grid
-                .as_ref()
-                .and_then(|grid| grid.row_contributions.as_deref())
-                .ok_or(LayoutError::InvalidGridStructure)?;
-            projected = item.project_rows(
-                rows,
-                plan.topology.placement.areas[index][ROWS].clone(),
-                plan.gap(ROWS, definite),
-                measurer,
-            )?;
+        let baseline_groups: Rc<[f32]> = Rc::from(self.baselines.groups.clone());
+        let mut realign = vec![false; self.items.len()];
+        for (index, mut item) in std::mem::take(&mut self.descendant_baselines) {
+            let target = self.baselines.groups[item.contribution.tracks.start];
+            realign[index] |= target > item.baseline;
+            super::items::add_baseline_shim(&mut item.contribution, target - item.baseline);
+            item.baseline = target;
+            self.contributions.push(item.contribution.clone());
+            self.baseline_items.push(item);
         }
-        contributions.extend(projected);
+        (baseline_groups, realign)
     }
-    let baseline_contributions = inherited_rows.then(|| std::rc::Rc::from(baseline_items));
-    let row_contributions = inherited_rows.then(|| std::rc::Rc::from(contributions.clone()));
+
+    /// Adds the subgridded descendants' row contributions, measuring those of the items
+    /// `realign` names again at `baseline_groups`.
+    fn realign_descendants(
+        &mut self,
+        measurer: &mut Measurer<'a>,
+        context: &GridContext<'a>,
+        baseline_groups: &Rc<[f32]>,
+        realign: &[bool],
+    ) -> Result<(), Failure> {
+        for (index, mut projected) in std::mem::take(&mut self.descendants) {
+            if realign[index] {
+                let item = &mut self.items[index];
+                item.parent = item
+                    .parent
+                    .clone()
+                    .map(|parent| parent.with_baselines(baseline_groups.clone()));
+                let measured = item.measure(measurer, context.fixed_heights[index], None)?;
+                let rows = measured
+                    .grid
+                    .as_ref()
+                    .and_then(|grid| grid.row_contributions.as_deref())
+                    .ok_or(LayoutError::InvalidGridStructure)?;
+                projected = item.project_rows(
+                    rows,
+                    context.plan.topology.placement.areas[index][ROWS].clone(),
+                    context.plan.gap(ROWS, context.definite),
+                    measurer,
+                )?;
+            }
+            self.contributions.extend(projected);
+        }
+        Ok(())
+    }
+}
+
+/// Sizes the container's rows by its items' `contributions` and resolves its used height.
+#[inline(never)]
+fn size_rows<'a>(
+    measurer: &Measurer<'a>,
+    context: &GridContext<'a>,
+    contributions: &mut RowContributions<'a>,
+    baseline_groups: Rc<[f32]>,
+) -> Result<GridRows, Failure> {
+    let GridContext {
+        block,
+        top,
+        bottom,
+        inherited_rows,
+        ref vertical,
+        definite,
+        ref plan,
+        ..
+    } = *context;
+    let style = block.style();
+    let baseline_contributions =
+        inherited_rows.then(|| Rc::from(std::mem::take(&mut contributions.baseline_items)));
+    let contributions = &contributions.contributions;
+    let row_contributions = inherited_rows.then(|| Rc::from(contributions.clone()));
     let rows = plan.sizes(
         ROWS,
         definite,
-        &contributions,
+        contributions,
         definite.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),
         matches!(
             style.flex.align_content,
@@ -281,7 +473,7 @@ pub(crate) fn measure<'a>(
         plan.sizes(
             ROWS,
             Some(content),
-            &contributions,
+            contributions,
             AvailableSpace::Definite(content),
             matches!(
                 style.flex.align_content,
@@ -292,54 +484,105 @@ pub(crate) fn measure<'a>(
     } else {
         rows
     };
-    let rows = std::rc::Rc::new(rows);
-    let constrained = definite.is_some() || rows.extent() > content;
-    let mut cells = Vec::with_capacity(prepared.len());
-    let child_ends = ChildEnds::new([block.block]);
-    let mut final_baselines = Baselines::new(plan.topology.placement.tracks[ROWS]);
-    final_baselines.groups.clone_from(&baselines.groups);
-    final_baselines
-        .last_groups
-        .clone_from(&baselines.last_groups);
-    for (index, (item, area)) in prepared
-        .into_iter()
-        .zip(&plan.topology.placement.areas)
-        .enumerate()
-    {
-        let range = rows.area(area[ROWS].clone());
-        let available = range.end - range.start;
-        let mut item = if item.source.image().is_some() {
-            Item::new(
-                item.source,
-                columns.area(area[COLUMNS].clone()),
-                &parent,
-                style,
-                Some(available),
-                plan.trimmed_sides(index),
-                measurer,
-            )?
-        } else {
-            item
-        };
-        item.inline_definite = plan.definite_columns(index, geometry.width, measurer);
-        item.inherit(
-            plan.child_context(index)
-                .map(|parent| parent.with_baselines(baseline_groups.clone())),
-            [Some(rows.clone()), Some(columns.clone())],
-        );
-        let measured = item.measure_area(measurer, available)?;
+    Ok(GridRows {
+        constrained: definite.is_some() || rows.extent() > content,
+        rows: Rc::new(rows),
+        height,
+        content,
+        baseline_groups,
+        row_contributions,
+        baseline_contributions,
+    })
+}
+
+/// Grid item `index`, `item` before the rows were sized, in its grid area once they are, with
+/// the area's extent in the rows.
+#[inline(never)]
+fn area_item<'a>(
+    measurer: &Measurer<'a>,
+    context: &GridContext<'a>,
+    geometry: &HorizontalBox,
+    rows: &GridRows,
+    (index, item): (usize, Item<'a>),
+) -> Result<(Item<'a>, Range<f32>), Failure> {
+    let plan = &context.plan;
+    let area = &plan.topology.placement.areas[index];
+    let range = rows.rows.area(area[ROWS].clone());
+    let mut item = if item.source.image().is_some() {
+        Item::new(
+            item.source,
+            context.columns.area(area[COLUMNS].clone()),
+            &context.parent,
+            context.block.style(),
+            Some(range.end - range.start),
+            plan.trimmed_sides(index),
+            measurer,
+        )?
+    } else {
+        item
+    };
+    item.inline_definite = plan.definite_columns(index, geometry.width, measurer);
+    item.inherit(
+        plan.child_context(index)
+            .map(|parent| parent.with_baselines(rows.baseline_groups.clone())),
+        [Some(rows.rows.clone()), Some(context.columns.clone())],
+    );
+    Ok((item, range))
+}
+
+impl<'a> GridCells<'a> {
+    #[inline(never)]
+    fn new(context: &GridContext<'a>, baselines: &Baselines) -> Self {
+        let mut final_baselines = Baselines::new(context.plan.topology.placement.tracks[ROWS]);
+        final_baselines.groups.clone_from(&baselines.groups);
+        final_baselines
+            .last_groups
+            .clone_from(&baselines.last_groups);
+        Self {
+            cells: Vec::with_capacity(context.plan.children.len()),
+            baselines: final_baselines,
+        }
+    }
+
+    /// Lays grid item `index`, `item` before the rows were sized, out in its area of `rows`
+    /// and adds its cell.
+    fn measure_item(
+        &mut self,
+        measurer: &mut Measurer<'a>,
+        context: &GridContext<'a>,
+        (geometry, rows): (&HorizontalBox, &GridRows),
+        (index, item): (usize, Item<'a>),
+    ) -> Result<(), Failure> {
+        let (item, range) = area_item(measurer, context, geometry, rows, (index, item))?;
+        let measured = item.measure_area(measurer, range.end - range.start)?;
+        self.push(context, index, (&item, range), measured);
+        Ok(())
+    }
+
+    /// Adds `item`, grid item `index` `measured` in its area `range` of the rows.
+    #[inline(never)]
+    fn push(
+        &mut self,
+        context: &GridContext<'a>,
+        index: usize,
+        (item, range): (&Item<'a>, Range<f32>),
+        measured: MeasuredBlock<'a>,
+    ) {
         let metrics = ItemMetrics::of(&measured);
-        final_baselines.push(
-            &area[ROWS],
+        self.baselines.push(
+            &context.plan.topology.placement.areas[index][ROWS],
             [
-                item.baseline(&metrics, cyclic_tracks[index]),
-                item.last_descent(&metrics, cyclic_tracks[index]),
+                item.baseline(&metrics, context.cyclic_tracks[index]),
+                item.last_descent(&metrics, context.cyclic_tracks[index]),
             ],
         );
-        let offset = range.start + item.top(available, measured.height);
-        cells.push(MeasuredCell {
+        let offset = range.start + item.top(range.end - range.start, measured.height);
+        self.cells.push(MeasuredCell {
             clipped_height: None,
-            after_events: child_ends.events_after(block.block, item.source).collect(),
+            after_events: context
+                .child_ends
+                .events_after(context.block.block, item.source)
+                .collect(),
             grid_cell: None,
             backgrounds: Vec::new(),
             block: measured,
@@ -350,6 +593,40 @@ pub(crate) fn measure<'a>(
             flex_item: true,
         });
     }
+}
+
+/// The grid container's box around its laid-out cells.
+#[inline(never)]
+fn finish_grid<'a>(
+    measurer: &mut Measurer<'a>,
+    context: GridContext<'a>,
+    (geometry, containing_height): (&HorizontalBox, Option<f32>),
+    rows: GridRows,
+    cells: GridCells<'a>,
+) -> MeasuredBlock<'a> {
+    let GridContext {
+        block,
+        top,
+        bottom,
+        definite,
+        plan,
+        columns,
+        ..
+    } = context;
+    let GridRows {
+        rows,
+        height,
+        content,
+        constrained,
+        baseline_groups,
+        row_contributions,
+        baseline_contributions,
+    } = rows;
+    let GridCells {
+        mut cells,
+        baselines: final_baselines,
+    } = cells;
+    let style = block.style();
     for (index, cell) in cells.iter_mut().enumerate() {
         cell.offset += final_baselines.offset(index);
     }
@@ -448,7 +725,7 @@ pub(crate) fn measure<'a>(
             )
     });
     items.push(FlowItem::Row(Box::new(MeasuredRow {
-        grid: Some(std::rc::Rc::new(grid_rows)),
+        grid: Some(Rc::new(grid_rows)),
         baselines: Some(container_baselines),
         collapsed: Vec::new(),
         background_rows: Vec::new(),
@@ -482,7 +759,7 @@ pub(crate) fn measure<'a>(
         .enumerate()
         .map(|(index, source)| (std::ptr::from_ref::<BlockBox>(*source), index))
         .collect();
-    let grid = Some(std::rc::Rc::new(super::Geometry {
+    let grid = Some(Rc::new(super::Geometry {
         row_contributions,
         baseline_contributions,
         baseline_groups,
@@ -491,7 +768,7 @@ pub(crate) fn measure<'a>(
         columns: std::cell::RefCell::new([(geometry.width.to_bits(), columns)].into()),
         items: item_indices,
     }));
-    Ok(MeasuredBlock {
+    MeasuredBlock {
         frame_key: None,
         frame_owner: None,
         math: None,
@@ -534,5 +811,5 @@ pub(crate) fn measure<'a>(
         continues: false,
         spanner_fragment: None,
         line_fragments: Vec::new(),
-    })
+    }
 }
