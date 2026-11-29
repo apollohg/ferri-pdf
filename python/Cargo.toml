@@ -24,5 +24,6 @@ workspace = true
 
 [dependencies]
 ferri-pdf = { path = ".." }
+minijinja.workspace = true
 pyo3.workspace = true
 serde_json.workspace = true

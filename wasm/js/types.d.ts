@@ -1,6 +1,14 @@
 /** HTML as text, or as bytes decoded by the HTML encoding rules. */
 export type Html = string | Uint8Array | ArrayBuffer;
 
+/** The values a Jinja template expands with, by name; they cross to the renderer as JSON. */
+export type TemplateData = Record<string, unknown>;
+
+/** With `data`, the HTML string is a Jinja template that expands with it. */
+export interface TemplateInput {
+  data?: TemplateData;
+}
+
 /** A recovered input problem, or with `losesContent`, content a resource limit left out. */
 export interface Diagnostic {
   message: string;
@@ -93,7 +101,7 @@ export interface RenderOptions {
 }
 
 /** One document of a multipart render, with its own base URL. */
-export interface Part {
+export interface Part extends TemplateInput {
   html: Html;
   baseUrl?: string;
 }
@@ -111,8 +119,8 @@ export class ContentLostError extends RenderError {
 
 /** The render functions of one entry, for its options and parts. */
 export interface Renderer<Options, PartInput> {
-  /** Render one HTML document to PDF. */
-  render(html: Html, options?: Options): Promise<RenderOutput>;
+  /** Render one HTML document, or a template with `data`, to PDF. */
+  render(html: Html, options?: Options & TemplateInput): Promise<RenderOutput>;
   /** Render independent documents into one PDF; each part starts a page. */
   renderParts(parts: Iterable<Html | PartInput>, options?: Options): Promise<MultipartOutput>;
 }

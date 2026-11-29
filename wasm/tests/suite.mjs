@@ -538,6 +538,77 @@ export function defineSuite(label, load, createRenderWorker) {
       });
     });
 
+    describe('templates', () => {
+      let root;
+      const texts = (headings) => headings.map((heading) => heading.text);
+
+      before(async () => {
+        root = path.join(directory, 'templates');
+        await mkdir(path.join(root, 'parts'), { recursive: true });
+        await writeFile(
+          path.join(root, 'layout.html'),
+          "<h1>{% block title %}{% endblock %}</h1>{% include 'parts/footer.html' %}",
+        );
+        await writeFile(path.join(root, 'parts', 'footer.html'), '<h2>{{ footer }}</h2>');
+        await writeFile(path.join(directory, 'secret.html'), '<h2>secret</h2>');
+      });
+
+      test('data is escaped and an object keeps its key order', async () => {
+        const output = await api.render(
+          '<h1>{{ customer }}</h1>{% for name, value in totals|items %}<h2>{{ name }} {{ value }}</h2>{% endfor %}',
+          { data: { customer: '<b>Ada</b> & co', totals: { subtotal: 100, gst: 10 } } },
+        );
+        assert.deepEqual(texts(output.headings), ['<b>Ada</b> & co', 'subtotal 100', 'gst 10']);
+      });
+
+      test('named templates load inside the base folder, over fetch rounds', async () => {
+        const template = "{% extends 'layout.html' %}{% block title %}{{ title }}{% endblock %}";
+        const data = { title: 'Quote 42', footer: 'Thanks' };
+        const output = await api.render(template, { base: root, data });
+        assert.deepEqual(texts(output.headings), ['Quote 42', 'Thanks']);
+        await assert.rejects(api.render("{% include '../secret.html' %}", { base: root, data }), (error) => {
+          assert.ok(error instanceof api.RenderError, `${error.name}: ${error.message}`);
+          assert.match(error.message, /secret\.html is unavailable: .*outside the allowed folder/);
+          return true;
+        });
+        const worker = createRenderWorker();
+        try {
+          const proxied = await worker.render(template, { base: root, data });
+          assert.deepEqual(texts(proxied.headings), ['Quote 42', 'Thanks']);
+        } finally {
+          await worker.terminate();
+        }
+      });
+
+      test('template parts fetch named templates against their own base', async () => {
+        const requested = [];
+        const fetch = (url) => {
+          requested.push(url);
+          return url === 'https://cdn.example/b/title.html' ? new TextEncoder().encode('<h1>{{ name }}</h1>') : null;
+        };
+        const output = await api.renderParts(
+          [
+            { html: '<h1>Cover</h1>' },
+            {
+              html: "{% include 'title.html' %}{% include 'missing.html' ignore missing %}",
+              baseUrl: 'https://cdn.example/b/part.html',
+              data: { name: 'Body' },
+            },
+          ],
+          { fetch },
+        );
+        assert.deepEqual(output.parts.flatMap((part) => texts(part.headings)), ['Cover', 'Body']);
+        assert.deepEqual(requested.sort(), ['https://cdn.example/b/missing.html', 'https://cdn.example/b/title.html']);
+      });
+
+      test('invalid templates and data are rejected', async () => {
+        await assert.rejects(api.render(new TextEncoder().encode('<h1>x</h1>'), { data: {} }), TypeError);
+        await assert.rejects(api.render('<h1>x</h1>', { data: () => {} }), TypeError);
+        await assert.rejects(api.render('<h1>{{ x }}</h1>', { data: ['x'] }), /must be a map of names to values/);
+        await assert.rejects(api.render('<h1>{{ x }</h1>', { data: {} }), /syntax error.*<template>:1/);
+      });
+    });
+
     for (const [name, css, open, close] of NESTED_CONSTRUCTS) {
       test(`${name} nested past the formatting limit render without a trap`, async () => {
         const html = `<!doctype html><style>${css}</style>${open.repeat(NESTING_PAST_LIMIT)}Deepest${close.repeat(NESTING_PAST_LIMIT)}`;

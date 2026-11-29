@@ -31,6 +31,19 @@ await writeFile('invoice.pdf', output.pdf);
 
 The WebAssembly module loads on the first render: the browser entry fetches `ferri_pdf_bg.wasm` from beside its script and the Node entry reads it from disk.
 
+## Templates
+
+Pass `data` and the input is a [Jinja](https://jinja.palletsprojects.com/templates/) template that expands with it before rendering:
+
+```js
+const output = await render(
+  "{% extends 'layout.html' %}{% block body %}<h1>Quote for {{ customer }}</h1>{% endblock %}",
+  { base: 'templates', data: { customer: 'Ada', lines: [{ item: 'Awning', price: 1200 }] } },
+);
+```
+
+`data` is an object that crosses to the renderer as JSON. Values print HTML-escaped unless marked `|safe`. The templates named by `include`, `extends` and `import` resolve against the base and load as other resources do, over the same fetch rounds and under the same local-file rules, as UTF-8. A template that does not compile or render, or names one that does not load, rejects with `RenderError`; add `ignore missing` to an `include` that may be absent. A part of `renderParts` takes `data` too.
+
 ## Remote resources
 
 Stylesheets, images and fonts load through `fetch`. The renderer first reports the URLs a document needs, the package fetches them in parallel, and this repeats until nothing is missing, because a fetched stylesheet can name more resources. `maxFetchRounds` and `maxFetchBytes` bound it.

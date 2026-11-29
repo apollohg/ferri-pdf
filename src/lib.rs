@@ -35,6 +35,7 @@ mod spec_data;
 mod style;
 mod svg;
 mod table;
+mod template;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -158,6 +159,9 @@ pub enum Error {
     Resource(#[from] ResourceError),
     #[error("CSS: {0}")]
     Css(#[from] StyleError),
+    /// A template that does not compile or render, or names a template that does not load.
+    #[error("template: {0}")]
+    Template(String),
     #[error("document formatting: {0}")]
     Document(String),
     #[error("layout: {0}")]
@@ -258,6 +262,35 @@ pub fn render_with_resolver(
         options,
         resolver,
     )
+}
+
+/// Render a Jinja template with `data`, a map of names to values, as [`render_html`] renders
+/// the HTML it expands to. Values are HTML-escaped unless marked `safe`. The templates it
+/// names in `include`, `extends` and `import` resolve against [`RenderOptions::base`] and
+/// load as its other resources do, as UTF-8.
+pub fn render_template<T: serde::Serialize + ?Sized>(
+    template: &str,
+    data: &T,
+    options: &RenderOptions,
+) -> Result<RenderOutput, Error> {
+    render_template_with_resolver(
+        template,
+        data,
+        options,
+        &default_resolver(options, &options.base),
+    )
+}
+
+/// Render a Jinja template, loading the templates it names and the document's resources
+/// through a caller-supplied resolver.
+pub fn render_template_with_resolver<T: serde::Serialize + ?Sized>(
+    template: &str,
+    data: &T,
+    options: &RenderOptions,
+    resolver: &dyn ResourceResolver,
+) -> Result<RenderOutput, Error> {
+    let html = template::Template::new(template, data).expand(&options.base, resolver)?;
+    render_with_resolver(&html, options, resolver)
 }
 
 /// Render buffered HTML bytes using standards encoding detection.

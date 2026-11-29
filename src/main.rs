@@ -4,7 +4,7 @@
 )]
 use ferri_pdf::{
     ContentLoss, FontPreferences, HtmlPart, ImageDpi, ImageOptions, JpegQuality, RenderOptions,
-    Url, render_bytes, render_parts,
+    Url, render_bytes, render_parts, render_template,
 };
 use std::io::{self, Read, Write};
 use std::{
@@ -13,7 +13,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "usage: ferri-pdf INPUT.html OUTPUT.pdf [--trace] [--headings HEADINGS.json] [--font-serif FAMILY] [--font-sans-serif FAMILY] [--font-monospace FAMILY] [--font-fallback FAMILY] [--system-fonts] [--font-dir DIR] [--jpeg-quality 1..100] [--image-dpi DPI] [--allow-content-loss] [--file-root DIR] [--part INPUT.html ...]";
+const USAGE: &str = "usage: ferri-pdf INPUT.html OUTPUT.pdf [--trace] [--headings HEADINGS.json] [--font-serif FAMILY] [--font-sans-serif FAMILY] [--font-monospace FAMILY] [--font-fallback FAMILY] [--system-fonts] [--font-dir DIR] [--jpeg-quality 1..100] [--image-dpi DPI] [--allow-content-loss] [--file-root DIR] [--data DATA.json] [--part INPUT.html ...]";
 const JPEG_QUALITY_FLAG: &str = "--jpeg-quality";
 const IMAGE_DPI_FLAG: &str = "--image-dpi";
 const PART_FLAG: &str = "--part";
@@ -25,6 +25,7 @@ const FONT_FALLBACK_FLAG: &str = "--font-fallback";
 const SYSTEM_FONTS_FLAG: &str = "--system-fonts";
 const FONT_DIR_FLAG: &str = "--font-dir";
 const FILE_ROOT_FLAG: &str = "--file-root";
+const DATA_FLAG: &str = "--data";
 const FIRST_FLAG_ARGUMENT: usize = 3;
 const TRACE_EXTENSION: &str = "trace.json";
 
@@ -102,7 +103,7 @@ fn validate_output_paths(inputs: &[&Path], outputs: &[(&str, Option<&Path>)]) ->
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
-                            "{role} {} aliases input HTML {}",
+                            "{role} {} aliases input {}",
                             path.display(),
                             input_path.display()
                         ),
@@ -127,6 +128,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut images = ImageOptions::default();
     let mut content_loss = ContentLoss::default();
     let mut file_root = None;
+    let mut data_path = None;
     let mut flags = args[FIRST_FLAG_ARGUMENT..].iter();
     while let Some(flag) = flags.next() {
         if flag == "--trace" && !trace {
@@ -141,6 +143,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .push(PathBuf::from(flags.next().ok_or(USAGE)?));
         } else if flag == FILE_ROOT_FLAG && file_root.is_none() {
             file_root = Some(PathBuf::from(flags.next().ok_or(USAGE)?));
+        } else if flag == DATA_FLAG && data_path.is_none() {
+            let path = Path::new(flags.next().ok_or(USAGE)?);
+            if path == Path::new("-") {
+                return Err("--data requires a JSON filename".into());
+            }
+            data_path = Some(path);
         } else if flag == PART_FLAG {
             let path = Path::new(flags.next().ok_or(USAGE)?);
             if path == Path::new("-") {
@@ -200,6 +208,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .copied()
         .chain((!stdin).then_some(source))
+        .chain(data_path)
         .collect();
     let output_paths = [
         ("PDF output", (!stdout).then_some(output)),
@@ -233,8 +242,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         fs::read(source)?
     };
+    // With data, every input is a Jinja template that expands with it.
+    let data = data_path
+        .map(
+            |path| -> Result<minijinja::Value, Box<dyn std::error::Error>> {
+                serde_json::from_slice(&fs::read(path)?)
+                    .map_err(|error| format!("{}: {error}", path.display()).into())
+            },
+        )
+        .transpose()?;
+    let template = |bytes| -> Result<&str, Box<dyn std::error::Error>> {
+        std::str::from_utf8(bytes).map_err(|error| format!("template: {error}").into())
+    };
+    let part = |bytes| -> Result<HtmlPart<'_>, Box<dyn std::error::Error>> {
+        Ok(match &data {
+            Some(data) => HtmlPart::from_template(template(bytes)?, data),
+            None => HtmlPart::from_bytes(bytes),
+        })
+    };
     let (pdf, page_count, located_headings, layout_json, diagnostics) = if part_paths.is_empty() {
-        let rendered = render_bytes(&html, &options)?;
+        let rendered = match &data {
+            Some(data) => render_template(template(&html)?, data, &options)?,
+            None => render_bytes(&html, &options)?,
+        };
         let layout = rendered
             .layout
             .as_ref()
@@ -260,14 +290,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Url::from_file_path(std::path::absolute(path)?)
                 .map_err(|()| "input path cannot form a file URL".into())
         };
-        let first = HtmlPart::from_bytes(&html);
+        let first = part(&html)?;
         let mut parts = vec![if stdin {
             first
         } else {
             first.with_base(file_base(source)?)
         }];
         for (bytes, path) in additional.iter().zip(&part_paths) {
-            parts.push(HtmlPart::from_bytes(bytes).with_base(file_base(path)?));
+            parts.push(part(bytes)?.with_base(file_base(path)?));
         }
         let rendered = render_parts(&parts, &options)?;
         let layout = if trace {

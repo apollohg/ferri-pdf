@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 
 use crate::document::{ParseOptions, StyledDocument};
+use crate::template::Template;
 use crate::writer::PdfPart;
 
 use crate::{
@@ -12,6 +13,7 @@ use crate::{
 enum HtmlSource<'a> {
     Text(&'a str),
     Bytes(&'a [u8]),
+    Template(Template<'a>),
 }
 
 /// A borrowed HTML input with an optional document-specific resource base.
@@ -31,6 +33,14 @@ impl<'a> HtmlPart<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Self {
         Self {
             source: HtmlSource::Bytes(bytes),
+            base: None,
+        }
+    }
+    /// Expand a Jinja template with `data`, as [`crate::render_template`] does; the
+    /// templates it names resolve against the part's base.
+    pub fn from_template<T: serde::Serialize + ?Sized>(template: &'a str, data: &T) -> Self {
+        Self {
+            source: HtmlSource::Template(Template::new(template, data)),
             base: None,
         }
     }
@@ -110,19 +120,25 @@ pub fn render_parts_with_resolvers<R: ResourceResolver>(
             presentation: crate::style::Presentation::Paged,
             ancestors: &[],
         };
-        let document = match part.source {
-            HtmlSource::Text(html) => StyledDocument::parse_with_options(html, &parse, resolver),
-            HtmlSource::Bytes(bytes) => {
-                StyledDocument::parse_bytes_with_options(bytes, &parse, resolver)
-            }
-        };
-        let pair = prepare_document(document, resolver).map_err(|source| match source {
+        let in_part = |source| match source {
             Error::Interrupted => source,
             source => Error::Part {
                 part: index + 1,
                 source: Box::new(source),
             },
-        })?;
+        };
+        let document = match &part.source {
+            HtmlSource::Text(html) => StyledDocument::parse_with_options(html, &parse, resolver),
+            HtmlSource::Bytes(bytes) => {
+                StyledDocument::parse_bytes_with_options(bytes, &parse, resolver)
+            }
+            HtmlSource::Template(template) => StyledDocument::parse_with_options(
+                &template.expand(base, resolver).map_err(in_part)?,
+                &parse,
+                resolver,
+            ),
+        };
+        let pair = prepare_document(document, resolver).map_err(in_part)?;
         if let Some(mut url) = pair
             .0
             .navigation()

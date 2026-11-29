@@ -126,6 +126,15 @@ function isTrap(error) {
   return error instanceof WebAssembly.RuntimeError || error instanceof RangeError;
 }
 
+/** `data` as the JSON the renderer expands a template with. */
+function templateData(data) {
+  const json = JSON.stringify(data);
+  if (json === undefined) {
+    throw new TypeError('template data must be serializable as JSON');
+  }
+  return json;
+}
+
 function failure({ message, lost, part }) {
   return lost ? new ContentLostError(message, lost, part ?? null) : new RenderError(message);
 }
@@ -145,8 +154,13 @@ export function createApi(environment) {
     let trapped = false;
     const job = new RenderJob(JSON.stringify(settings), multipart);
     try {
-      for (const { html, baseUrl, directory = false } of documents) {
-        if (typeof html === 'string') {
+      for (const { html, data, baseUrl, directory = false } of documents) {
+        if (data !== undefined) {
+          if (typeof html !== 'string') {
+            throw new TypeError('a template must be a string');
+          }
+          job.addTemplate(html, templateData(data), baseUrl, directory);
+        } else if (typeof html === 'string') {
           job.addText(html, baseUrl, directory);
         } else {
           job.addBytes(bytesOf(html, 'HTML'), baseUrl, directory);
@@ -182,11 +196,11 @@ export function createApi(environment) {
     if (part === null || typeof part !== 'object') {
       throw new TypeError('a part must be a string, bytes or a { html } object');
     }
-    return { html: part.html, ...environment.partBase(part) };
+    return { html: part.html, data: part.data, ...environment.partBase(part) };
   }
 
   return {
-    render: (html, options) => run([{ html }], false, options),
+    render: (html, { data, ...options } = {}) => run([{ html, data }], false, options),
     renderParts: async (parts, options) => run(Array.from(parts, document), true, options),
   };
 }

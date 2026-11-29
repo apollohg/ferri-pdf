@@ -105,6 +105,18 @@ krilla = { package = "ferri-pdf-krilla", path = "vendor/krilla", version = "=0.8
 rustybuzz = "0.20"
 scraper = { version = "0.27", default-features = false }
 serde = { version = "1", features = ["derive"] }
+# Jinja templates expanded into HTML before parsing; insertion-ordered maps keep the order of
+# Python dicts and JavaScript objects passed as JSON.
+minijinja = { version = "=3.1.0", default-features = false, features = [
+    "adjacent_loop_items",
+    "builtins",
+    "macros",
+    "multi_template",
+    "preserve_order",
+    "serde",
+    "std_collections",
+    "urlencode",
+] }
 serde_json = "1"
 same-file = "1.0"
 libc = "0.2"
@@ -230,6 +242,7 @@ krilla.workspace = true
 kurbo.workspace = true
 i_overlay.workspace = true
 log.workspace = true
+minijinja.workspace = true
 moxcms.workspace = true
 percent-encoding.workspace = true
 png.workspace = true

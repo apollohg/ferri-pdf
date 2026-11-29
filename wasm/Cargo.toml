@@ -24,6 +24,7 @@ workspace = true
 # The crate is empty for every other target, so host builds of the workspace skip these.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 ferri-pdf = { path = "..", default-features = false }
+minijinja.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wasm-bindgen.workspace = true

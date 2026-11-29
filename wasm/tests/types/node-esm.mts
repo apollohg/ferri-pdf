@@ -21,6 +21,8 @@ try {
     void [part, lost];
   }
 }
+await render('<h1>{{ name }}</h1>', { base: 'templates', data: { name: 'Ada' } });
+await renderParts([{ html: '<h1>{{ name }}</h1>', base: 'templates', data: { name: 'Ada' } }]);
 const worker = createRenderWorker();
 const pages: number = (await worker.render('<p>x</p>', { base: '.' })).pageCount;
 await worker.terminate();

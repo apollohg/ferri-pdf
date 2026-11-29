@@ -26,8 +26,11 @@ Use `-` for stdin or stdout. Options:
 | `--trace` | Write the measured layout next to the PDF |
 | `--allow-content-loss` | Write the PDF even when a resource limit left content out |
 | `--file-root DIR` | Read local files inside this folder instead of the input's |
+| `--data DATA.json` | Expand the input and every part as a Jinja template with this JSON object |
 
 A document reads local files only inside the folder of its input file, or the current directory when the input is stdin. `--file-root DIR` names another folder, for example a shared assets folder above the input. Content fetched over HTTP(S) never reads a local file.
+
+With `--data`, templates named by `include`, `extends` and `import` load from the input's folder under the same rules.
 
 Invalid markup, unsupported CSS and missing resources never fail a render; they are recovered as the specifications say and printed as warnings. Input that exceeds a resource limit so that content is left out fails with the losses listed, unless `--allow-content-loss` is given.
 
@@ -63,6 +66,31 @@ let options = RenderOptions {
 
 Besides `@font-face` web fonts, only the bundled Liberation and DejaVu fonts are used unless `options.print.fonts.system_fonts` is set or `font_dirs` lists folders; then `font-family`, `local()` and the generic and fallback preferences can also name the fonts installed there. Installed fonts are read only from the system font folders and the folders you give, never from a path the document chooses.
 
+### Templates
+
+`render_template` expands a [Jinja](https://jinja.palletsprojects.com/templates/) template with any `Serialize` data, then renders the HTML, so the template needs no separate rendering step:
+
+```rust
+use ferri_pdf::{render_template, RenderOptions};
+
+#[derive(serde::Serialize)]
+struct Quote<'a> {
+    customer: &'a str,
+}
+
+let options = RenderOptions {
+    base: std::path::Path::new("templates").into(),
+    ..Default::default()
+};
+let output = render_template(
+    "{% extends 'layout.html' %}{% block body %}<h1>Quote for {{ customer }}</h1>{% endblock %}",
+    &Quote { customer: "Ada" },
+    &options,
+)?;
+```
+
+Values print HTML-escaped unless marked `|safe`. The templates named by `include`, `extends` and `import` resolve against `base` and load through the resolver like any other resource, under the same file rules, as UTF-8. A template that does not compile or render, or names one that does not load, returns `Error::Template`; add `ignore missing` to an `include` that may be absent. `HtmlPart::from_template` puts a template in a multipart render, and `render_template_with_resolver` takes your own resolver.
+
 Recovered input is reported in `output.diagnostics`. When a resource limit leaves content out, rendering returns `Error::ContentLost` with those diagnostics; set `content_loss: ContentLoss::Render` to get the PDF anyway.
 
 ## Python
@@ -76,6 +104,9 @@ import ferri_pdf
 
 output = ferri_pdf.render("<h1>Hello</h1>", ferri_pdf.RenderOptions(base="assets"))
 open("hello.pdf", "wb").write(output.pdf)
+
+# With data, the input is a Jinja template; included templates load from the base.
+output = ferri_pdf.render("<h1>Hello {{ name }}</h1>", data={"name": "Ada"})
 ```
 
 Local files are read only inside `base`; without it none is read. Pass `file_root` to read inside another folder, such as `RenderOptions(base="templates/invoice", file_root="templates")`.
@@ -102,6 +133,9 @@ const url = URL.createObjectURL(new Blob([output.pdf], { type: 'application/pdf'
 // In Node, with import or require: local files are read only inside the base directory.
 const output = await render(html, { base: 'templates/invoice' });
 await writeFile('invoice.pdf', output.pdf);
+
+// With data, the input is a Jinja template; included templates load from the base.
+const quote = await render('<h1>Quote for {{ customer }}</h1>', { data: { customer: 'Ada' } });
 ```
 
 Without a `base` Node reads no local file. Pass `fileRoot` to read inside another folder, such as `{ base: 'templates/invoice', fileRoot: 'templates' }`.

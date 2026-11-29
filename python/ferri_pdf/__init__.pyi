@@ -1,5 +1,5 @@
 import os
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Literal
 
 __version__: str
@@ -56,6 +56,7 @@ class Part:
         *,
         base: str | os.PathLike[str] | None = None,
         base_url: str | None = None,
+        data: Mapping[str, Any] | None = None,
     ) -> None: ...
 
 class Diagnostic:
@@ -108,7 +109,12 @@ class MultipartOutput:
     @property
     def parts(self) -> tuple[PartOutput, ...]: ...
 
-def render(html: str | bytes, options: RenderOptions | None = None) -> RenderOutput: ...
+def render(
+    html: str | bytes,
+    options: RenderOptions | None = None,
+    *,
+    data: Mapping[str, Any] | None = None,
+) -> RenderOutput: ...
 def render_parts(
     parts: Iterable[str | bytes | Part], options: RenderOptions | None = None
 ) -> MultipartOutput: ...

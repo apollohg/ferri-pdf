@@ -30,7 +30,7 @@ mod ferri_pdf_module {
     };
     use pyo3::exceptions::{PyTypeError, PyValueError};
     use pyo3::prelude::*;
-    use pyo3::types::{PyBytes, PyString, PyTuple};
+    use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 
     use super::resolver::Loader;
     #[pymodule_export]
@@ -49,6 +49,7 @@ mod ferri_pdf_module {
     const PART_ATTRIBUTE: &str = "part";
     /// Matches the Rust library, whose default resolver fetches HTTP(S) resources.
     const ALLOW_HTTP: bool = true;
+    const ALLOW_NAN: &str = "allow_nan";
 
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -59,9 +60,27 @@ mod ferri_pdf_module {
     enum Html {
         Text(String),
         Bytes(Vec<u8>),
+        /// A Jinja template and the data it expands with.
+        Template {
+            source: String,
+            data: minijinja::Value,
+        },
     }
     impl Html {
-        fn extract(html: &Bound<'_, PyAny>) -> PyResult<Self> {
+        /// The HTML `html` holds, or with `data`, the template it holds.
+        fn extract(html: &Bound<'_, PyAny>, data: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+            if let Some(data) = data {
+                let Ok(source) = html.cast::<PyString>() else {
+                    return Err(PyTypeError::new_err(format!(
+                        "a template must be str, not {}",
+                        html.get_type().name()?
+                    )));
+                };
+                return Ok(Self::Template {
+                    source: source.to_str()?.to_owned(),
+                    data: template_data(data)?,
+                });
+            }
             if let Ok(text) = html.cast::<PyString>() {
                 Ok(Self::Text(text.to_str()?.to_owned()))
             } else if let Ok(bytes) = html.cast::<PyBytes>() {
@@ -77,8 +96,21 @@ mod ferri_pdf_module {
             match self {
                 Self::Text(text) => HtmlPart::from_html(text),
                 Self::Bytes(bytes) => HtmlPart::from_bytes(bytes),
+                Self::Template { source, data } => HtmlPart::from_template(source, data),
             }
         }
+    }
+
+    /// `data` as a template value, through the JSON it serializes to; a mapping keeps its order.
+    fn template_data(data: &Bound<'_, PyAny>) -> PyResult<minijinja::Value> {
+        let py = data.py();
+        let options = PyDict::new(py);
+        options.set_item(ALLOW_NAN, false)?;
+        let json = py
+            .import("json")?
+            .call_method("dumps", (data,), Some(&options))?;
+        serde_json::from_str(json.cast::<PyString>()?.to_str()?)
+            .map_err(|error| PyValueError::new_err(format!("data: {error}")))
     }
 
     fn resource_base(
@@ -297,7 +329,8 @@ mod ferri_pdf_module {
         }
     }
 
-    /// One document of a multipart render, with its own resource base.
+    /// One document of a multipart render, with its own resource base; with `data`, `html` is
+    /// a Jinja template that expands with it.
     #[pyclass(frozen)]
     struct Part {
         html: Html,
@@ -307,14 +340,15 @@ mod ferri_pdf_module {
     #[pymethods]
     impl Part {
         #[new]
-        #[pyo3(signature = (html, *, base = None, base_url = None))]
+        #[pyo3(signature = (html, *, base = None, base_url = None, data = None))]
         fn new(
             html: &Bound<'_, PyAny>,
             base: Option<PathBuf>,
             base_url: Option<&str>,
+            data: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
             Ok(Self {
-                html: Html::extract(html)?,
+                html: Html::extract(html, data)?,
                 base: resource_base(base, base_url)?,
             })
         }
@@ -444,15 +478,17 @@ mod ferri_pdf_module {
         }
     }
 
-    /// Render one HTML document (str, or bytes decoded by the HTML encoding rules) to PDF.
+    /// Render one HTML document (str, or bytes decoded by the HTML encoding rules) to PDF;
+    /// with `data`, `html` is a Jinja template that expands with it.
     #[pyfunction]
-    #[pyo3(signature = (html, options = None))]
+    #[pyo3(signature = (html, options = None, *, data = None))]
     fn render(
         py: Python<'_>,
         html: &Bound<'_, PyAny>,
         options: Option<&Bound<'_, RenderOptions>>,
+        data: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<RenderOutput> {
-        let html = Html::extract(html)?;
+        let html = Html::extract(html, data)?;
         let defaults = RenderOptions::default();
         let options = options.map_or(&defaults, Bound::get);
         let loader = options.loader(py);
@@ -463,6 +499,9 @@ mod ferri_pdf_module {
                 Html::Text(text) => ferri_pdf::render_with_resolver(text, options, resolver),
                 Html::Bytes(bytes) => {
                     ferri_pdf::render_bytes_with_resolver(bytes, options, resolver)
+                }
+                Html::Template { source, data } => {
+                    ferri_pdf::render_template_with_resolver(source, data, options, resolver)
                 }
             }
         })?;
@@ -489,7 +528,7 @@ mod ferri_pdf_module {
                 let item = item?;
                 match item.cast::<Part>() {
                     Ok(part) => Ok((part.get().html.clone(), part.get().base.clone())),
-                    Err(_) => Html::extract(&item).map(|html| (html, None)),
+                    Err(_) => Html::extract(&item, None).map(|html| (html, None)),
                 }
             })
             .collect::<PyResult<Vec<_>>>()?;

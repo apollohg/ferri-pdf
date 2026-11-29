@@ -22,6 +22,20 @@ with open("hello.pdf", "wb") as file:
 
 The interpreter lock is released while rendering, so threads render in parallel.
 
+## Templates
+
+Pass `data` and the input is a [Jinja](https://jinja.palletsprojects.com/templates/) template that expands with it before rendering:
+
+```python
+output = ferri_pdf.render(
+    "{% extends 'layout.html' %}{% block body %}<h1>Quote for {{ customer }}</h1>{% endblock %}",
+    ferri_pdf.RenderOptions(base="templates"),
+    data={"customer": "Ada", "lines": [{"item": "Awning", "price": 1200}]},
+)
+```
+
+`data` is a mapping of JSON-serializable values. Values print HTML-escaped unless marked `|safe`. The templates named by `include`, `extends` and `import` resolve against the base and load as other resources do: local files only inside the base folder or `file_root`, other URLs through the HTTP client or `fetch`. They are read as UTF-8. A template that does not compile or render, or names one that does not load, raises `RenderError`; add `ignore missing` to an `include` that may be absent. `Part` takes `data` too.
+
 ## Options
 
 ```python

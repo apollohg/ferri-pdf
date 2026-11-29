@@ -19,10 +19,16 @@ const PART_BASE_URL: &str = "part baseUrl";
 const RESOURCE_URL: &str = "resource url";
 const RESOURCE_FILE_ROOT: &str = "resource fileRoot";
 const UNFINISHED: &str = "the render job has not finished";
+const TEMPLATE_DATA: &str = "template data";
 
 enum Html {
     Text(String),
     Bytes(Vec<u8>),
+    /// A Jinja template and the data it expands with.
+    Template {
+        source: String,
+        data: minijinja::Value,
+    },
 }
 
 struct Part {
@@ -35,6 +41,7 @@ impl Part {
         let part = match &self.html {
             Html::Text(text) => HtmlPart::from_html(text),
             Html::Bytes(bytes) => HtmlPart::from_bytes(bytes),
+            Html::Template { source, data } => HtmlPart::from_template(source, data),
         };
         match &self.base {
             Some(base) => part.with_base(base.clone()),
@@ -180,6 +187,28 @@ impl RenderJob {
         directory: bool,
     ) -> Result<(), JsError> {
         self.add(Html::Bytes(html), base_url, directory)
+    }
+
+    /// Adds a Jinja template that expands with `data`, the JSON of a map of names to values;
+    /// the templates it names are fetched as resources are.
+    #[wasm_bindgen(js_name = addTemplate)]
+    pub fn add_template(
+        &mut self,
+        template: String,
+        data: &str,
+        base_url: Option<String>,
+        directory: bool,
+    ) -> Result<(), JsError> {
+        let data = serde_json::from_str(data)
+            .map_err(|error| JsError::new(&format!("{TEMPLATE_DATA}: {error}")))?;
+        self.add(
+            Html::Template {
+                source: template,
+                data,
+            },
+            base_url,
+            directory,
+        )
     }
 
     /// Renders with the resources supplied so far. Returns, as JSON, the `{ url, fileRoot }`
@@ -340,6 +369,9 @@ impl RenderJob {
             }
             Some(Html::Bytes(bytes)) => {
                 ferri_pdf::render_bytes_with_resolver(bytes, &self.options, resources)
+            }
+            Some(Html::Template { source, data }) => {
+                ferri_pdf::render_template_with_resolver(source, data, &self.options, resources)
             }
             None => Err(PdfError::EmptyParts.into()),
         }?;
