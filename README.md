@@ -1,6 +1,6 @@
 # Ferri PDF
 
-An HTML and CSS to PDF renderer for print, written in pure Rust. No browser and no JavaScript.
+An HTML and CSS to PDF renderer for print, written in pure Rust. It needs no browser and runs no JavaScript.
 
 It covers the CSS print stack: paged media, page-margin boxes and named pages, fragmentation, floats, flex, grid, tables, multi-column, text shaping and bidi, and SVG and raster images (PNG, JPEG, GIF, WebP, AVIF, HEIC).
 
@@ -30,7 +30,7 @@ Use `-` for stdin or stdout. Options:
 
 A document reads local files only inside the folder of its input file, or the current directory when the input is stdin. `--file-root DIR` names another folder, for example a shared assets folder above the input. Content fetched over HTTP(S) never reads a local file.
 
-With `--data`, templates named by `include`, `extends` and `import` load from the input's folder under the same rules.
+With `--data`, templates named by `include`, `extends` and `import` load from the input's folder under the same rules, and a template fetched over HTTP(S) cannot name a local one.
 
 Invalid markup, unsupported CSS and missing resources never fail a render; they are recovered as the specifications say and printed as warnings. Input that exceeds a resource limit so that content is left out fails with the losses listed, unless `--allow-content-loss` is given.
 
@@ -68,7 +68,7 @@ Besides `@font-face` web fonts, only the bundled Liberation and DejaVu fonts are
 
 ### Templates
 
-`render_template` expands a [Jinja](https://jinja.palletsprojects.com/templates/) template with any `Serialize` data, then renders the HTML, so the template needs no separate rendering step:
+`render_template` expands a [Jinja](https://jinja.palletsprojects.com/templates/) template with any `Serialize` data and renders the resulting HTML in one call:
 
 ```rust
 use ferri_pdf::{render_template, RenderOptions};
@@ -89,7 +89,7 @@ let output = render_template(
 )?;
 ```
 
-Values print HTML-escaped unless marked `|safe`. The templates named by `include`, `extends` and `import` resolve against `base` and load through the resolver like any other resource, under the same file rules, as UTF-8. A template that does not compile or render, or names one that does not load, returns `Error::Template`; add `ignore missing` to an `include` that may be absent. `HtmlPart::from_template` puts a template in a multipart render, and `render_template_with_resolver` takes your own resolver.
+Values print HTML-escaped unless marked `|safe`. Templates named by `include`, `extends` and `import` resolve against `base`, not against the template that names them, and load as UTF-8 through the resolver under the same file rules as other resources. A template that does not compile or render, or that names one that does not load, returns `Error::Template`. Add `ignore missing` to an `include` that may be absent. A template fetched over HTTP(S) that names a local one also returns `Error::Template`, even with `ignore missing`. `HtmlPart::from_template` puts a template in a multipart render, and `render_template_with_resolver` takes your own resolver.
 
 Recovered input is reported in `output.diagnostics`. When a resource limit leaves content out, rendering returns `Error::ContentLost` with those diagnostics; set `content_loss: ContentLoss::Render` to get the PDF anyway.
 
