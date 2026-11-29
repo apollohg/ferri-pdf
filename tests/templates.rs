@@ -197,6 +197,99 @@ fn a_failing_template_part_names_its_part() {
     }
 }
 
+const REMOTE_BASE: &str = "https://cdn.example/templates/";
+const LOCAL_FROM_REMOTE: &str = "the content that names it is not local";
+/// `{% include 'parts/footer.html' %}`, which a `data:` URL's text would otherwise expand in
+/// the template naming it.
+const FOOTER_INCLUDE_BASE64: &str = "eyUgaW5jbHVkZSAncGFydHMvZm9vdGVyLmh0bWwnICV9";
+
+/// Remote templates from memory, at their own URL, and local files as the default resolver
+/// reads them.
+struct RemoteAndLocal {
+    remote: BTreeMap<String, String>,
+    local: ferri_pdf::FileResolver,
+}
+impl ResourceResolver for RemoteAndLocal {
+    fn resolve(&self, reference: &str, base: &ResourceBase) -> Result<Resource, ResourceError> {
+        let url = base.resolve(reference)?;
+        match self.remote.get(url.as_str()) {
+            Some(text) => Ok(Resource {
+                bytes: text.clone().into_bytes(),
+                base: ResourceBase::Url(url),
+            }),
+            None => self.local.resolve(reference, base),
+        }
+    }
+}
+
+#[test]
+fn a_remote_template_reads_no_local_template() {
+    let templates = Templates::new("remote");
+    let options = templates.options();
+    let data = BTreeMap::from([("footer", "Thanks")]);
+    let remote = |name: &str| format!("{REMOTE_BASE}{name}");
+    let resolver = RemoteAndLocal {
+        remote: BTreeMap::from([
+            (
+                remote("banner.html"),
+                "<h1>Banner</h1>{% include '{}' %}".replace("{}", &remote("logo.html")),
+            ),
+            (remote("logo.html"), "<h2>Logo</h2>".to_owned()),
+            (
+                remote("direct.html"),
+                "{% include 'parts/footer.html' %}".to_owned(),
+            ),
+            (
+                remote("through-data.html"),
+                format!("{{% include 'data:text/html;base64,{FOOTER_INCLUDE_BASE64}' %}}"),
+            ),
+            (
+                remote("layout.html"),
+                "{% extends 'layout.html' %}".to_owned(),
+            ),
+        ]),
+        local: options.file_resolver(&options.base),
+    };
+    let output = render_template_with_resolver(
+        &format!(
+            "{{% include '{}' %}}{{% include 'parts/footer.html' %}}",
+            remote("banner.html")
+        ),
+        &data,
+        &options,
+        &resolver,
+    )
+    .unwrap_or_else(|error| panic!("a remote template naming a remote one must load: {error}"));
+    assert_eq!(
+        heading_texts(&output),
+        ["Banner", "Logo", "Thanks"],
+        "the local document still reads its own local partial beside the remote ones"
+    );
+    for (case, name) in [
+        ("an include", "direct.html"),
+        (
+            "an include through a data URL it names",
+            "through-data.html",
+        ),
+        ("an extends", "layout.html"),
+    ] {
+        let message = template_failure(
+            render_template_with_resolver(
+                &format!("{{% include '{}' ignore missing %}}", remote(name)),
+                &data,
+                &options,
+                &resolver,
+            ),
+            case,
+        );
+        assert!(
+            message.contains(LOCAL_FROM_REMOTE),
+            "{case} of a local template by remote content must be refused, even when ignored \
+             as missing: {message}"
+        );
+    }
+}
+
 /// Like the JavaScript package's resources: a URL not yet supplied is recorded and the render
 /// interrupted, for the caller to supply what was recorded and render again.
 #[derive(Default)]
