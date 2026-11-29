@@ -36,7 +36,7 @@ Invalid markup, unsupported CSS and missing resources print warnings instead of 
 
 ```toml
 [dependencies]
-ferri-pdf = "0.2"
+ferri-pdf = "0.3"
 ```
 
 ```rust
